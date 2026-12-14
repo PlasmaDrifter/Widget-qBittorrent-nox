@@ -24,6 +24,7 @@ KCM.SimpleKCM {
     property string cfg_iconName: "qbittorrent"
     property string cfg_iconColor: "#ffffff"
     property alias cfg_useIconColor: colorizeCheck.checked
+    property alias cfg_iconSize: iconSizeSpin.value
 
     property alias cfg_bgColor: bgColorSwatch.color
     property alias cfg_textColor: textColorSwatch.color
@@ -172,6 +173,20 @@ KCM.SimpleKCM {
             id: colorizeCheck
             Kirigami.FormData.label: i18n("Colourize icon:")
             text: i18n("Tint icon with a custom colour")
+        }
+
+        QQC2.SpinBox {
+            id: iconSizeSpin
+            Kirigami.FormData.label: i18n("Icon size (px):")
+            from: 12
+            to: 128
+            stepSize: 2
+            textFromValue: function(value, locale) {
+                return value + " px";
+            }
+            valueFromText: function(text, locale) {
+                return parseInt(text, 10);
+            }
         }
 
         RowLayout {

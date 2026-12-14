@@ -42,6 +42,10 @@ PlasmoidItem {
     readonly property string iconName: plasmoid.configuration.iconName || "qbittorrent"
     readonly property color iconColor: plasmoid.configuration.iconColor || "#ffffff"
     readonly property bool useIconColor: plasmoid.configuration.useIconColor !== undefined ? plasmoid.configuration.useIconColor : false
+    readonly property int configuredIconSize: plasmoid.configuration.iconSize || 22
+    readonly property var effectiveIconSource: (root.iconName.endsWith(".svg") && !root.iconName.includes("/"))
+        ? Qt.resolvedUrl("../icons/" + root.iconName)
+        : root.iconName
 
     property var historyStore: []
 
@@ -457,15 +461,17 @@ PlasmoidItem {
         id: compactView
         Item {
             id: compactRoot
-            Layout.minimumWidth: Kirigami.Units.iconSizes.small
-            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-            Layout.fillHeight: true
+            Layout.minimumWidth: root.configuredIconSize
+            Layout.preferredWidth: root.configuredIconSize
+            Layout.minimumHeight: root.configuredIconSize
+            Layout.preferredHeight: root.configuredIconSize
 
             Kirigami.Icon {
                 anchors.centerIn: parent
-                width: Math.min(parent.width, parent.height)
-                height: width
-                source: root.iconName
+                width: root.configuredIconSize
+                height: root.configuredIconSize
+                roundToIconSize: false
+                source: root.effectiveIconSource
                 isMask: root.useIconColor
                 color: root.iconColor
             }
