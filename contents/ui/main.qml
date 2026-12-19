@@ -18,10 +18,10 @@ PlasmoidItem {
     compactRepresentation: compactView
     fullRepresentation: fullView
 
-    readonly property string webUiUrl: plasmoid.configuration.webUiUrl || "http://localhost:8080"
+    readonly property string webUiUrl: (plasmoid.configuration.webUiUrl || "http://localhost:8080").toString().trim().replace(/\/+$/, "")
     readonly property string username: plasmoid.configuration.username || ""
     readonly property string password: plasmoid.configuration.password !== undefined ? plasmoid.configuration.password : ""
-    readonly property int updateInterval: plasmoid.configuration.updateInterval || 4
+    readonly property int updateInterval: Math.max(1, plasmoid.configuration.updateInterval || 4)
 
     property string selectedTimeframe: plasmoid.configuration.selectedTimeframe || "3h"
 
@@ -48,6 +48,12 @@ PlasmoidItem {
         : root.iconName
 
     property var historyStore: []
+    property int historyVersion: 0
+    property bool historyLoaded: false
+    property bool historyDirty: false
+    property bool dbTableInitialized: false
+    property real lastSavedDl: -1
+    property real lastSavedUp: -1
 
     property real currentDlSpeed: 0
     property real currentUpSpeed: 0
@@ -67,9 +73,48 @@ PlasmoidItem {
     property string sidCookie: ""
     property bool isLoggingIn: false
     property bool isFetching: false
+    property bool destroying: false
+    property var activeLoginReq: null
+    property var activeStatsReq: null
+    property int authFailures: 0
+    property real nextAllowedAuthTime: 0
+    property int offlineFailures: 0
+    property real nextAllowedFetchTime: 0
+
+    function authBackoffMs(failures) {
+        var steps = [5000, 15000, 60000, 300000];
+        return steps[Math.min(Math.max(0, failures - 1), steps.length - 1)];
+    }
+
+    function offlineBackoffMs(failures) {
+        var steps = [5000, 15000, 30000, 60000, 120000];
+        return steps[Math.min(Math.max(0, failures - 1), steps.length - 1)];
+    }
+
+    function abortActiveRequests() {
+        var loginReq = root.activeLoginReq;
+        root.activeLoginReq = null;
+        if (loginReq) {
+            try { loginReq.abort(); } catch (e) {}
+        }
+        var statsReq = root.activeStatsReq;
+        root.activeStatsReq = null;
+        if (statsReq) {
+            try { statsReq.abort(); } catch (e) {}
+        }
+        root.isLoggingIn = false;
+        root.isFetching = false;
+    }
 
     function openHistoryDb() {
-        return LocalStorage.openDatabaseSync("qbittorrentgraph_history", "1.0", "qBittorrent Graph History", 4000000);
+        var db = LocalStorage.openDatabaseSync("qbittorrentgraph_history", "1.0", "qBittorrent Graph History", 4000000);
+        if (!root.dbTableInitialized) {
+            db.transaction(function(tx) {
+                tx.executeSql("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY, samples TEXT, updated_at INTEGER)");
+            });
+            root.dbTableInitialized = true;
+        }
+        return db;
     }
 
     function writeHistoryDb(serialized) {
@@ -77,7 +122,6 @@ PlasmoidItem {
             var db = openHistoryDb();
             var key = String(Plasmoid.id || "default");
             db.transaction(function(tx) {
-                tx.executeSql("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY, samples TEXT, updated_at INTEGER)");
                 tx.executeSql("INSERT OR REPLACE INTO history(id, samples, updated_at) VALUES (?, ?, ?)", [key, serialized, Date.now()]);
             });
             return true;
@@ -88,21 +132,21 @@ PlasmoidItem {
     }
 
     function readHistoryDb() {
-        var result = "";
         try {
             var db = openHistoryDb();
             var key = String(Plasmoid.id || "default");
+            var result = "";
             db.transaction(function(tx) {
-                tx.executeSql("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY, samples TEXT, updated_at INTEGER)");
                 var rs = tx.executeSql("SELECT samples FROM history WHERE id = ?", [key]);
                 if (rs.rows.length > 0) {
                     result = rs.rows.item(0).samples || "";
                 }
             });
+            return result;
         } catch (e) {
             console.warn("qbittorrentgraph: SQLite read failed", e);
+            return null;
         }
-        return result;
     }
 
     function updateTimeframeStats() {
@@ -113,9 +157,16 @@ PlasmoidItem {
         else if (root.selectedTimeframe === "7d") rangeMs = 7 * 24 * 3600000;
 
         var startTime = now - rangeMs;
-        var rawSamples = (root.historyStore || []).filter(function(item) {
-            return item.t >= startTime;
-        });
+        var cutoff24h = now - 24 * 3600000;
+        var cutoff3h = now - 3 * 3600000;
+        var store = root.historyStore || [];
+        var rawSamples = [];
+        for (var k = 0; k < store.length; k++) {
+            var item = store[k];
+            if (item && item.t >= startTime) {
+                rawSamples.push(item);
+            }
+        }
 
         if (rawSamples.length === 0) {
             timeframeDlBytes = 0;
@@ -125,17 +176,35 @@ PlasmoidItem {
 
         var totalDl = 0;
         var totalUp = 0;
+        var nominalLiveDt = Math.min(12, Math.max(1, root.updateInterval));
         for (var i = 0; i < rawSamples.length; i++) {
-            var dt = 0;
+            var sample = rawSamples[i];
+            var rawDt = 0;
             if (i === 0) {
-                dt = (rawSamples.length > 1) ? Math.max(0.5, (rawSamples[1].t - rawSamples[0].t) / 1000) : root.updateInterval;
+                rawDt = (rawSamples.length > 1) ? Math.max(0.5, (rawSamples[1].t - sample.t) / 1000) : Math.max(1, root.updateInterval);
             } else {
-                dt = Math.max(0.5, (rawSamples[i].t - rawSamples[i - 1].t) / 1000);
+                rawDt = Math.max(0.5, (sample.t - rawSamples[i - 1].t) / 1000);
             }
-            // Allow downsampled historical buckets to reflect their full time span
-            dt = Math.min(3600, dt);
-            totalDl += rawSamples[i].dl * dt;
-            totalUp += rawSamples[i].up * dt;
+
+            var isCompacted = (sample.n !== undefined && sample.n > 1);
+            var tierWidth = 15;
+            if (sample.t < cutoff24h) {
+                tierWidth = 1800;
+            } else if (sample.t < cutoff3h) {
+                tierWidth = 180;
+            }
+
+            var dt = rawDt;
+            if (sample.t >= cutoff3h && !isCompacted) {
+                if (dt > 60) {
+                    dt = nominalLiveDt;
+                }
+            } else if (dt > tierWidth * 1.5) {
+                dt = tierWidth;
+            }
+
+            totalDl += sample.dl * dt;
+            totalUp += sample.up * dt;
         }
 
         timeframeDlBytes = totalDl;
@@ -150,33 +219,40 @@ PlasmoidItem {
     }
 
     function formatBytes(bytes) {
-        if (bytes >= 1099511627776) return (bytes / 1099511627776).toFixed(1) + " TB";
-        if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + " GB";
-        if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB";
-        if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
+        if (bytes >= 1099511627776) return (bytes / 1099511627776).toFixed(1) + " TiB";
+        if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(1) + " GiB";
+        if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MiB";
+        if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KiB";
         return bytes.toFixed(0) + " B";
     }
 
-    function formatMaxSpeed(kbps) {
-        if (kbps >= 1024) return (kbps / 1024).toFixed(1) + "M";
-        return kbps + "K";
-    }
-
     function saveLifetimeStats() {
-        var store = (historyStore || []).slice();
-        var serialized = JSON.stringify(store);
-        writeHistoryDb(serialized);
-        if (plasmoid.configuration.historyCache && plasmoid.configuration.historyCache.length > 0) {
-            plasmoid.configuration.historyCache = "";
+        if (root.historyLoaded && root.historyDirty && root.historyStore && root.historyStore.length > 0) {
+            var serialized = JSON.stringify(root.historyStore);
+            if (writeHistoryDb(serialized)) {
+                root.historyDirty = false;
+                if (plasmoid.configuration.historyCache && plasmoid.configuration.historyCache.length > 0) {
+                    plasmoid.configuration.historyCache = "";
+                }
+            }
         }
-        plasmoid.configuration.alltimeDl = lifetimeDlBytes;
-        plasmoid.configuration.alltimeUp = lifetimeUpBytes;
+        if (root.lifetimeDlBytes !== root.lastSavedDl) {
+            plasmoid.configuration.alltimeDl = root.lifetimeDlBytes;
+            root.lastSavedDl = root.lifetimeDlBytes;
+        }
+        if (root.lifetimeUpBytes !== root.lastSavedUp) {
+            plasmoid.configuration.alltimeUp = root.lifetimeUpBytes;
+            root.lastSavedUp = root.lifetimeUpBytes;
+        }
     }
 
     Component.onCompleted: {
+        root.lastSavedDl = root.lifetimeDlBytes;
+        root.lastSavedUp = root.lifetimeUpBytes;
         try {
             var legacyCache = plasmoid.configuration.historyCache;
             var rawCache = readHistoryDb();
+            var dbReadOk = (rawCache !== null);
             var migratedFromLegacy = false;
             if ((!rawCache || rawCache.length <= 5) && legacyCache && legacyCache.length > 5) {
                 rawCache = legacyCache;
@@ -191,183 +267,269 @@ PlasmoidItem {
                         return item && item.t >= cutoff7d;
                     });
                     if (valid.length > 0) {
-                        historyStore = valid;
+                        root.historyStore = valid;
+                        root.historyVersion++;
                         updateTimeframeStats();
                     }
                     if (migratedFromLegacy && writeHistoryDb(JSON.stringify(valid))) {
                         plasmoid.configuration.historyCache = "";
+                        dbReadOk = true;
                     }
                 }
             }
+            root.historyLoaded = dbReadOk;
         } catch (e) {
-            // cache read fallback
+            console.warn("qbittorrentgraph: failed to parse history cache", e);
+            root.historyLoaded = false;
         }
     }
 
     function doLogin(callback) {
-        if (isLoggingIn) return;
-        isLoggingIn = true;
+        if (root.destroying || root.isLoggingIn) return;
+        var now = Date.now();
+        if (now < root.nextAllowedAuthTime) {
+            if (callback) callback(false);
+            return;
+        }
+        root.isLoggingIn = true;
 
         var req = new XMLHttpRequest();
+        var finished = false;
+        root.activeLoginReq = req;
         req.timeout = 5000;
         req.withCredentials = true;
-        req.open("POST", webUiUrl + "/api/v2/auth/login");
+        req.open("POST", root.webUiUrl + "/api/v2/auth/login");
         req.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+
+        function finishLogin(ok, errText) {
+            if (finished) return;
+            finished = true;
+            if (root.activeLoginReq === req) root.activeLoginReq = null;
+            root.isLoggingIn = false;
+            if (root.destroying) return;
+
+            if (ok) {
+                root.authFailures = 0;
+                root.nextAllowedAuthTime = 0;
+                root.offlineFailures = 0;
+                root.nextAllowedFetchTime = 0;
+                root.statusText = "";
+                if (callback) callback(true);
+            } else {
+                root.sidCookie = "";
+                root.authFailures++;
+                root.nextAllowedAuthTime = Date.now() + authBackoffMs(root.authFailures);
+                root.statusText = errText;
+                if (callback) callback(false);
+            }
+        }
+
         req.onerror = function() {
-            isLoggingIn = false;
-            statusText = "Connection failed";
-            if (callback) callback(false);
+            finishLogin(false, "Connection failed");
         };
         req.ontimeout = function() {
-            isLoggingIn = false;
-            statusText = "Auth timeout";
-            if (callback) callback(false);
+            finishLogin(false, "Auth timeout");
         };
         req.onreadystatechange = function() {
-            if (req.readyState === XMLHttpRequest.DONE) {
-                isLoggingIn = false;
-                var text = req.responseText ? req.responseText.trim() : "";
-                var setCookie = req.getResponseHeader("Set-Cookie") || req.getResponseHeader("set-cookie");
-                if (!setCookie) {
-                    var allHeaders = req.getAllResponseHeaders();
-                    var m = allHeaders.match(/Set-Cookie:\s*([^\r\n]+)/i);
-                    if (m) setCookie = m[1];
-                }
-                if (setCookie) {
-                    var sidMatch = setCookie.match(/SID=[^;,\r\n]+/i);
-                    if (sidMatch) {
-                        sidCookie = sidMatch[0];
-                    }
-                }
+            if (finished || req.readyState !== XMLHttpRequest.DONE) return;
+            if (req.status === 0) {
+                finishLogin(false, "Connection failed");
+                return;
+            }
 
-                if (req.status === 200 && (text === "Ok." || sidCookie !== "")) {
-                    statusText = "";
-                    if (callback) callback(true);
-                } else if (req.status === 200 || req.status === 204) {
-                    statusText = "";
-                    if (callback) callback(true);
-                } else {
-                    statusText = "Auth Error (" + req.status + ")";
-                    if (callback) callback(false);
+            var text = req.responseText ? req.responseText.trim() : "";
+            var allHeaders = req.getAllResponseHeaders() || "";
+            var headerLines = [];
+            var directCookie = req.getResponseHeader("Set-Cookie") || req.getResponseHeader("set-cookie");
+            if (directCookie) headerLines.push(directCookie);
+            var re = /^Set-Cookie:\s*([^\r\n]+)/gim;
+            var m;
+            while ((m = re.exec(allHeaders)) !== null) {
+                headerLines.push(m[1]);
+            }
+            var foundSid = "";
+            for (var h = 0; h < headerLines.length; h++) {
+                var sidMatch = headerLines[h].match(/(?:QBT_)?SID(?:_\d+)?=[^;,\r\n]+/i);
+                if (sidMatch) {
+                    foundSid = sidMatch[0];
+                    break;
                 }
+            }
+
+            if (req.status === 200 && text === "Ok.") {
+                if (foundSid) root.sidCookie = foundSid;
+                finishLogin(true, "");
+            } else if (req.status === 204) {
+                if (foundSid) root.sidCookie = foundSid;
+                finishLogin(true, "");
+            } else if (req.status === 200) {
+                finishLogin(false, text === "Fails." ? "Auth failed (bad credentials)" : "Auth rejected");
+            } else {
+                finishLogin(false, "Auth Error (" + req.status + ")");
             }
         };
         var body = "username=" + encodeURIComponent(username) + "&password=" + encodeURIComponent(password);
         req.send(body);
     }
 
-    function fetchStats() {
-        if (isFetching) return;
-        isFetching = true;
+    function fetchStats(force) {
+        if (root.destroying || root.isFetching || root.isLoggingIn) return;
+        var nowCheck = Date.now();
+        if (!force) {
+            if (nowCheck < root.nextAllowedAuthTime || nowCheck < root.nextAllowedFetchTime) {
+                return;
+            }
+        }
+        root.isFetching = true;
 
         var req = new XMLHttpRequest();
+        var finished = false;
+        root.activeStatsReq = req;
         req.timeout = 5000;
         req.withCredentials = true;
-        req.open("GET", webUiUrl + "/api/v2/transfer/info");
-        if (sidCookie !== "") {
-            req.setRequestHeader("Cookie", sidCookie);
+        req.open("GET", root.webUiUrl + "/api/v2/transfer/info");
+        if (root.sidCookie !== "") {
+            req.setRequestHeader("Cookie", root.sidCookie);
         }
+
+        function finishOffline(errText) {
+            if (finished) return;
+            finished = true;
+            if (root.activeStatsReq === req) root.activeStatsReq = null;
+            root.isFetching = false;
+            if (root.destroying) return;
+            root.offlineFailures++;
+            root.nextAllowedFetchTime = Date.now() + offlineBackoffMs(root.offlineFailures);
+            root.statusText = errText;
+        }
+
         req.onerror = function() {
-            isFetching = false;
-            statusText = "Offline / unreachable";
+            finishOffline("Offline / unreachable");
         };
         req.ontimeout = function() {
-            isFetching = false;
-            statusText = "Request timeout";
+            finishOffline("Request timeout");
         };
         req.onreadystatechange = function() {
-            if (req.readyState === XMLHttpRequest.DONE) {
-                isFetching = false;
-                if (req.status === 200) {
-                    try {
-                        var parsedData = JSON.parse(req.responseText);
-                        var rawDl = (parsedData && parsedData.dl_info_speed !== undefined) ? parsedData.dl_info_speed : 0;
-                        var rawUp = (parsedData && parsedData.up_info_speed !== undefined) ? parsedData.up_info_speed : 0;
+            if (finished || req.readyState !== XMLHttpRequest.DONE) return;
+            if (req.status === 0) {
+                finishOffline("Offline / unreachable");
+                return;
+            }
+            finished = true;
+            if (root.activeStatsReq === req) root.activeStatsReq = null;
+            root.isFetching = false;
+            if (root.destroying) return;
 
-                        var newSessDl = (parsedData && parsedData.dl_info_data !== undefined) ? parsedData.dl_info_data : 0;
-                        var newSessUp = (parsedData && parsedData.up_info_data !== undefined) ? parsedData.up_info_data : 0;
+            if (req.status === 200) {
+                try {
+                    var parsedData = JSON.parse(req.responseText);
+                    var rawDl = (parsedData && parsedData.dl_info_speed !== undefined) ? parsedData.dl_info_speed : 0;
+                    var rawUp = (parsedData && parsedData.up_info_speed !== undefined) ? parsedData.up_info_speed : 0;
 
-                        sessionDlBytes = newSessDl;
-                        sessionUpBytes = newSessUp;
+                    var newSessDl = (parsedData && parsedData.dl_info_data !== undefined) ? parsedData.dl_info_data : 0;
+                    var newSessUp = (parsedData && parsedData.up_info_data !== undefined) ? parsedData.up_info_data : 0;
 
-                        var now = Date.now();
-                        var calcDl = 0, calcUp = 0;
+                    sessionDlBytes = newSessDl;
+                    sessionUpBytes = newSessUp;
 
-                        if (prevSessionDl >= 0 && lastFetchTime > 0) {
-                            var deltaDl = newSessDl >= prevSessionDl ? (newSessDl - prevSessionDl) : newSessDl;
-                            var deltaUp = newSessUp >= prevSessionUp ? (newSessUp - prevSessionUp) : newSessUp;
-                            var rawDt = Math.max(0.5, (now - lastFetchTime) / 1000);
-                            var clampedDt = Math.min(rawDt, Math.max(60, root.updateInterval * 4));
+                    var now = Date.now();
+                    var calcDl = 0, calcUp = 0;
 
-                            calcDl = deltaDl / clampedDt;
-                            calcUp = deltaUp / clampedDt;
+                    if (prevSessionDl >= 0 && lastFetchTime > 0) {
+                        var deltaDl = newSessDl >= prevSessionDl ? (newSessDl - prevSessionDl) : newSessDl;
+                        var deltaUp = newSessUp >= prevSessionUp ? (newSessUp - prevSessionUp) : newSessUp;
+                        var rawDt = Math.max(0.5, (now - lastFetchTime) / 1000);
+                        var clampedDt = Math.min(rawDt, Math.max(60, root.updateInterval * 4));
 
-                            if (deltaDl > 0 || deltaUp > 0) {
-                                lifetimeDlBytes += deltaDl;
-                                lifetimeUpBytes += deltaUp;
-                            }
-                        } else {
-                            if (lifetimeDlBytes === 0) lifetimeDlBytes = newSessDl;
-                            if (lifetimeUpBytes === 0) lifetimeUpBytes = newSessUp;
+                        calcDl = deltaDl / clampedDt;
+                        calcUp = deltaUp / clampedDt;
+
+                        if (deltaDl > 0 || deltaUp > 0) {
+                            lifetimeDlBytes += deltaDl;
+                            lifetimeUpBytes += deltaUp;
                         }
+                    } else {
+                        if (lifetimeDlBytes === 0) lifetimeDlBytes = newSessDl;
+                        if (lifetimeUpBytes === 0) lifetimeUpBytes = newSessUp;
+                    }
 
-                        prevSessionDl = newSessDl;
-                        prevSessionUp = newSessUp;
-                        lastFetchTime = now;
+                    prevSessionDl = newSessDl;
+                    prevSessionUp = newSessUp;
+                    lastFetchTime = now;
 
-                        currentDlSpeed = (rawDl > 0) ? rawDl : calcDl;
-                        currentUpSpeed = (rawUp > 0) ? rawUp : calcUp;
+                    currentDlSpeed = (rawDl > 0) ? rawDl : calcDl;
+                    currentUpSpeed = (rawUp > 0) ? rawUp : calcUp;
 
-                        statusText = "";
+                    root.authFailures = 0;
+                    root.nextAllowedAuthTime = 0;
+                    root.offlineFailures = 0;
+                    root.nextAllowedFetchTime = 0;
+                    root.statusText = "";
 
-                        var store = (historyStore || []).slice();
-                        store.push({ t: now, dl: currentDlSpeed, up: currentUpSpeed });
+                    var store = root.historyStore;
+                    if (!Array.isArray(store)) {
+                        store = [];
+                        root.historyStore = store;
+                    }
+                    store.push({ t: now, dl: currentDlSpeed, up: currentUpSpeed });
 
+                    // Stratified retention tuned below threshold (~1420 max samples) so compaction only runs periodically
+                    if (store.length > 1600) {
                         var cutoff7d = now - (7 * 24 * 60 * 60 * 1000);
                         var cutoff24h = now - (24 * 60 * 60 * 1000);
                         var cutoff3h = now - (3 * 60 * 60 * 1000);
+                        var compacted = [];
+                        var lastT = 0;
+                        for (var s = 0; s < store.length; s++) {
+                            var pt = store[s];
+                            if (!pt || pt.t < cutoff7d) continue;
 
-                        // Stratified retention tuned below threshold (~1420 max samples) so compaction only runs periodically
-                        if (store.length > 1600) {
-                            var compacted = [];
-                            var lastT = 0;
-                            for (var s = 0; s < store.length; s++) {
-                                var pt = store[s];
-                                if (!pt || pt.t < cutoff7d) continue;
-
-                                var minGap = 15000; // 15s for last 3h (<= 720 pts)
-                                if (pt.t < cutoff24h) {
-                                    minGap = 1800000; // 30m for 1d - 7d (<= 288 pts)
-                                } else if (pt.t < cutoff3h) {
-                                    minGap = 180000; // 3m for 3h - 24h (<= 420 pts)
-                                }
-
-                                if ((pt.t - lastT >= minGap) || (s === store.length - 1)) {
-                                    compacted.push(pt);
-                                    lastT = pt.t;
-                                } else if (compacted.length > 0) {
-                                    var prevPt = compacted[compacted.length - 1];
-                                    prevPt.dl = (prevPt.dl + pt.dl) / 2;
-                                    prevPt.up = (prevPt.up + pt.up) / 2;
-                                }
+                            var minGap = 15000; // 15s for last 3h (<= 720 pts)
+                            if (pt.t < cutoff24h) {
+                                minGap = 1800000; // 30m for 1d - 7d (<= 288 pts)
+                            } else if (pt.t < cutoff3h) {
+                                minGap = 180000; // 3m for 3h - 24h (<= 420 pts)
                             }
-                            if (compacted.length > 1450) {
-                                compacted = compacted.slice(compacted.length - 1450);
+
+                            var ptN = (pt.n !== undefined && pt.n > 0) ? pt.n : 1;
+                            if ((pt.t - lastT >= minGap) || (s === store.length - 1)) {
+                                var entry = { t: pt.t, dl: pt.dl, up: pt.up };
+                                if (ptN > 1) entry.n = ptN;
+                                compacted.push(entry);
+                                lastT = pt.t;
+                            } else if (compacted.length > 0) {
+                                var prevPt = compacted[compacted.length - 1];
+                                var prevN = (prevPt.n !== undefined && prevPt.n > 0) ? prevPt.n : 1;
+                                var totalN = prevN + ptN;
+                                prevPt.dl = (prevPt.dl * prevN + pt.dl * ptN) / totalN;
+                                prevPt.up = (prevPt.up * prevN + pt.up * ptN) / totalN;
+                                prevPt.n = totalN;
                             }
-                            store = compacted;
                         }
-
-                        historyStore = store;
-                    } catch (e) {
-                        statusText = "Parse Error";
+                        if (compacted.length > 1450) {
+                            compacted = compacted.slice(compacted.length - 1450);
+                        }
+                        root.historyStore = compacted;
                     }
-                } else if (req.status === 403 || req.status === 401) {
+
+                    root.historyDirty = true;
+                    root.historyVersion++;
+                } catch (e) {
+                    root.statusText = "Parse Error";
+                }
+            } else if (req.status === 403 || req.status === 401) {
+                root.sidCookie = "";
+                if (Date.now() >= root.nextAllowedAuthTime) {
                     doLogin(function(success) {
-                        if (success) fetchStats();
+                        if (success) fetchStats(true);
                     });
                 } else {
-                    statusText = "HTTP " + req.status;
+                    root.statusText = "Auth cooling down";
                 }
+            } else {
+                root.offlineFailures++;
+                root.nextAllowedFetchTime = Date.now() + offlineBackoffMs(root.offlineFailures);
+                root.statusText = "HTTP " + req.status;
             }
         };
         req.send();
@@ -404,9 +566,9 @@ PlasmoidItem {
                 var p3 = pts[j + 2 >= pts.length ? j + 1 : j + 2];
 
                 var cp1x = p1.x + (p2.x - p0.x) * tension;
-                var cp1y = Math.max(4, Math.min(canvasHeight, p1.y + (p2.y - p0.y) * tension));
+                var cp1y = Math.max(3, Math.min(canvasHeight - 3, p1.y + (p2.y - p0.y) * tension));
                 var cp2x = p2.x - (p3.x - p1.x) * tension;
-                var cp2y = Math.max(4, Math.min(canvasHeight, p2.y - (p3.y - p1.y) * tension));
+                var cp2y = Math.max(3, Math.min(canvasHeight - 3, p2.y - (p3.y - p1.y) * tension));
 
                 ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
             }
@@ -426,23 +588,56 @@ PlasmoidItem {
 
     onExpandedChanged: {
         if (root.expanded) {
+            root.offlineFailures = 0;
+            root.nextAllowedFetchTime = 0;
             updateTimeframeStats();
-            fetchStats();
+            fetchStats(Date.now() >= root.nextAllowedAuthTime);
         }
     }
-    onHistoryStoreChanged: {
+    onHistoryVersionChanged: {
         if (root.expanded || plasmoid.location === PlasmaCore.Types.Floating) {
             updateTimeframeStats();
         }
     }
     onSelectedTimeframeChanged: updateTimeframeStats()
 
+    Connections {
+        target: plasmoid.configuration
+        function onWebUiUrlChanged() {
+            root.abortActiveRequests();
+            root.sidCookie = "";
+            root.authFailures = 0;
+            root.nextAllowedAuthTime = 0;
+            root.offlineFailures = 0;
+            root.nextAllowedFetchTime = 0;
+            root.fetchStats(true);
+        }
+        function onUsernameChanged() {
+            root.abortActiveRequests();
+            root.sidCookie = "";
+            root.authFailures = 0;
+            root.nextAllowedAuthTime = 0;
+            root.offlineFailures = 0;
+            root.nextAllowedFetchTime = 0;
+            root.fetchStats(true);
+        }
+        function onPasswordChanged() {
+            root.abortActiveRequests();
+            root.sidCookie = "";
+            root.authFailures = 0;
+            root.nextAllowedAuthTime = 0;
+            root.offlineFailures = 0;
+            root.nextAllowedFetchTime = 0;
+            root.fetchStats(true);
+        }
+    }
+
     Timer {
         interval: (root.expanded ? Math.max(1, root.updateInterval) : 12) * 1000
         running: true
         repeat: true
         triggeredOnStart: true
-        onTriggered: fetchStats()
+        onTriggered: fetchStats(false)
     }
 
     Timer {
@@ -453,6 +648,8 @@ PlasmoidItem {
     }
 
     Component.onDestruction: {
+        root.destroying = true;
+        abortActiveRequests();
         saveLifetimeStats();
     }
 
@@ -509,47 +706,52 @@ PlasmoidItem {
                 anchors.margins: 8
                 spacing: 6
 
-                // Header Container with Centered Buttons, Timeframe Stats & Pinned Left/Right Labels
-                Item {
+                // Header Container with Centered Buttons, Timeframe Stats & Left/Right Labels
+                RowLayout {
                     Layout.fillWidth: true
-                    implicitHeight: 42
+                    spacing: 6
 
-                    // Download Speed Label (Pinned Left)
+                    // Download Speed Label (Left)
                     PlasmaComponents3.Label {
-                        anchors.left: parent.left
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.minimumWidth: 90
+                        horizontalAlignment: Text.AlignLeft
                         text: "↓ " + formatSpeed(currentDlSpeed)
                         color: root.dlColor
                         font.bold: true
                         font.pixelSize: 13
                     }
 
+                    Item { Layout.fillWidth: true }
+
                     // Centered Column: Timeframe Selector Buttons & Transferred Data Underneath
-                    Column {
-                        anchors.centerIn: parent
+                    ColumnLayout {
+                        Layout.alignment: Qt.AlignCenter
                         spacing: 5
 
                         // Timeframe Selector Buttons (3h, 12h, 24h, 7d)
-                        Row {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
                             spacing: 4
 
                             Repeater {
                                 model: ["3h", "12h", "24h", "7d"]
                                 delegate: Rectangle {
-                                    width: 36
-                                    height: 20
+                                    readonly property color themeText: Kirigami.Theme.textColor
+                                    readonly property bool selected: root.selectedTimeframe === modelData
+                                    Layout.preferredWidth: 36
+                                    Layout.preferredHeight: 20
                                     radius: 3
-                                    color: root.selectedTimeframe === modelData ? Qt.rgba(1, 1, 1, 0.25) : Qt.rgba(1, 1, 1, 0.08)
-                                    border.color: root.selectedTimeframe === modelData ? root.textColor : Qt.rgba(1, 1, 1, 0.15)
+                                    color: selected ? Qt.rgba(themeText.r, themeText.g, themeText.b, 0.22) : Qt.rgba(themeText.r, themeText.g, themeText.b, 0.08)
+                                    border.color: selected ? themeText : Qt.rgba(themeText.r, themeText.g, themeText.b, 0.18)
                                     border.width: 1
 
                                     Text {
                                         anchors.centerIn: parent
                                         text: modelData
-                                        color: root.selectedTimeframe === modelData ? root.textColor : Qt.rgba(1, 1, 1, 0.6)
+                                        color: parent.selected ? parent.themeText : Qt.rgba(parent.themeText.r, parent.themeText.g, parent.themeText.b, 0.65)
                                         font.pixelSize: 11
-                                        font.bold: root.selectedTimeframe === modelData
+                                        font.bold: parent.selected
                                     }
 
                                     MouseArea {
@@ -565,8 +767,8 @@ PlasmoidItem {
                         }
 
                         // Timeframe Transferred Data (Centered Directly Under Buttons)
-                        Row {
-                            anchors.horizontalCenter: parent.horizontalCenter
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
                             spacing: 8
 
                             PlasmaComponents3.Label {
@@ -585,10 +787,13 @@ PlasmoidItem {
                         }
                     }
 
-                    // Upload Speed Label (Pinned Right)
+                    Item { Layout.fillWidth: true }
+
+                    // Upload Speed Label (Right)
                     PlasmaComponents3.Label {
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.minimumWidth: 90
+                        horizontalAlignment: Text.AlignRight
                         text: "↑ " + formatSpeed(currentUpSpeed)
                         color: root.upColor
                         font.bold: true
@@ -607,8 +812,13 @@ PlasmoidItem {
 
                         Connections {
                             target: root
-                            function onHistoryStoreChanged() {
+                            function onHistoryVersionChanged() {
                                 if (root.expanded || plasmoid.location === PlasmaCore.Types.Floating) {
+                                    fullCanvas.requestPaint();
+                                }
+                            }
+                            function onExpandedChanged() {
+                                if (root.expanded) {
                                     fullCanvas.requestPaint();
                                 }
                             }
@@ -617,6 +827,18 @@ PlasmoidItem {
                                     fullCanvas.requestPaint();
                                 }
                             }
+                        }
+
+                        Connections {
+                            target: plasmoid.configuration
+                            function onDlColorChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onUpColorChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onTextColorChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onDlMaxMbpsChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onUpMaxKbpsChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onUseIconColorChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onIconColorChanged() { Qt.callLater(fullCanvas.requestPaint); }
+                            function onBgOpacityChanged() { Qt.callLater(fullCanvas.requestPaint); }
                         }
 
                         onPaint: {
